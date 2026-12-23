@@ -45,6 +45,12 @@ func run(_ path: String, _ args: [String], input: String? = nil,
         if chunk.isEmpty { h.readabilityHandler = nil; done.signal() }
         else if until?(snapshot) == true { done.signal() }
     }
+    // Apps opened from Finder get a bare PATH; npm-installed CLIs need node on it.
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = [URL(fileURLWithPath: path).deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin",
+                   env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
+    env["USER"] = env["USER"] ?? NSUserName()   // Claude Code needs it to find its sign-in
+    p.environment = env
     do { try p.run() } catch { return nil }
     if let s = input { try? inp.fileHandleForWriting.write(contentsOf: Data(s.utf8)) }
     if until == nil { try? inp.fileHandleForWriting.close() }
@@ -94,7 +100,7 @@ func parseResetDate(_ text: String) -> Double? {
 
 func fetchClaude() -> Agent {
     var a = Agent(name: "Claude", short: "C")
-    guard let bin = firstExecutable([home + "/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]) else {
+    guard let bin = firstExecutable([home + "/.local/bin/claude", home + "/.claude/local/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]) else {
         a.note = "Claude Code not found"; return a
     }
     guard let data = run(bin, ["-p", "/usage", "--output-format", "json", "--no-session-persistence",
@@ -181,6 +187,7 @@ func fetchGrok() -> Agent {
         a.note = "Week reset since the last reading (\(when)). Open Grok Bot to update."
         return a
     }
+    a.updated = found.readAt
     a.windows = [Window(label: "Weekly", usedPercent: used, resetsAt: reset)]
     a.note = "As of \(when), from Grok Bot. Open it to update."
     return a
@@ -210,7 +217,7 @@ func fetchAll() -> [Agent] {
         lock.lock(); results[i] = r; lock.unlock()
     }
     let now = Date().timeIntervalSince1970
-    return (results.compactMap { $0 } + fetchCustom()).map { var a = $0; a.updated = now; return a }
+    return (results.compactMap { $0 } + fetchCustom()).map { var a = $0; a.updated = a.updated ?? now; return a }
 }
 
 // MARK: - Views
@@ -220,6 +227,13 @@ final class Store: ObservableObject {
     @Published var loading = false
     @Published var updated: Date?
     var onChange: () -> Void = {}
+
+    // Grok is just a local file, so it can be re-read often at almost no cost.
+    func rereadGrok() {
+        guard !loading, let i = agents.firstIndex(where: { $0.name == "Grok" }) else { return }
+        agents[i] = fetchGrok()
+        onChange()
+    }
 
     func refresh() {
         if loading { return }
@@ -274,7 +288,7 @@ struct AgentView: View {
                     HStack {
                         Text(w.label).font(.caption)
                         Spacer()
-                        Text("\(Int(w.usedPercent.rounded()))% used · \(100 - Int(w.usedPercent.rounded()))% left")
+                        Text("\(Int(w.usedPercent.rounded()))% used · \(max(0, 100 - Int(w.usedPercent.rounded())))% left")
                             .font(.caption.monospacedDigit())
                     }
                     GeometryReader { g in
@@ -288,6 +302,10 @@ struct AgentView: View {
                 }
             }
             if let note = agent.note { Text(note).font(.caption2).foregroundStyle(.secondary) }
+            if agent.name == "Grok", let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anysphere.sand") {
+                Button("Open Grok Bot") { NSWorkspace.shared.openApplication(at: app, configuration: .init()) }
+                    .controlSize(.small)
+            }
         }
     }
 }
@@ -342,13 +360,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onChange = { [weak self] in self?.updateTitle() }
         store.refresh()
         Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.store.refresh() }
+        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.store.rereadGrok() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.store.refresh() }   // give the network a moment
+        }
     }
 
     func updateTitle() {
-        let parts = store.agents.filter { !$0.windows.isEmpty }.map { a -> String in
+        let parts = store.agents.compactMap { a -> String? in
+            let name = a.short ?? String(a.name.prefix(1))
+            if a.windows.isEmpty { return a.name == "Grok" && a.note?.hasPrefix("Week reset") == true ? "\(name) ?" : nil }
             let main = a.windows.filter { $0.label == "5-hour" || $0.label == "Weekly" }
             let shown = main.isEmpty ? Array(a.windows.prefix(2)) : main
-            return "\(a.short ?? String(a.name.prefix(1))) " + shown.map { "\(Int($0.usedPercent.rounded()))" }.joined(separator: "·")
+            let old = a.name == "Grok" && Date().timeIntervalSince1970 - (a.updated ?? 0) > 3600
+            return "\(name) \(old ? "~" : "")" + shown.map { "\(Int($0.usedPercent.rounded()))" }.joined(separator: "·")
         }
         item.button?.title = parts.isEmpty ? "◔ !" : "◔ " + parts.joined(separator: "  ")
     }
@@ -361,6 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func show() {
+        store.rereadGrok()
         if let u = store.updated, Date().timeIntervalSince(u) > 60 { store.refresh() }
         guard !popover.isShown, let button = item.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -389,6 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Entry
 // --print dumps the readings; --snapshot <file> renders the panel to a PNG.
 
+signal(SIGPIPE, SIG_IGN)   // writing to a tool that already quit returns an error instead of crashing
 let args = CommandLine.arguments
 if args.contains("--print") {
     let enc = JSONEncoder()

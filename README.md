@@ -19,7 +19,7 @@ Needs macOS 13 or newer.
 |---|---|---|
 | Claude | Claude Code, signed in | runs its `/usage` command |
 | ChatGPT / Codex | ChatGPT app or Codex CLI, signed in | asks Codex for account limits |
-| Grok | Grok Bot app | reads the last usage reading Grok Bot saved; may be out of date |
+| Grok | Grok Bot app | reads the last usage reading Grok Bot saved; `~` in the menu bar means it is over an hour old, `?` that the week has reset since |
 
 An agent you don't have shows a short "not found" or "no reading" note.
 
