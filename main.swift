@@ -18,6 +18,8 @@ struct Agent: Codable {
     var resetsAvailable: Int?
     var note: String?
     var updated: Double?
+    var missing: Bool?         // not installed on this Mac
+    var expired: Bool?         // the last reading is from a limit period that has ended
 }
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -56,7 +58,10 @@ func run(_ path: String, _ args: [String], input: String? = nil,
     if until == nil { try? inp.fileHandleForWriting.close() }
     let result = done.wait(timeout: .now() + timeout)
     out.fileHandleForReading.readabilityHandler = nil
-    if p.isRunning { p.terminate() }
+    if until != nil || result == .timedOut { p.terminate() }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+    }
     lock.lock(); defer { lock.unlock() }
     return result == .success ? data : nil
 }
@@ -90,7 +95,8 @@ func parseResetDate(_ text: String) -> Double? {
         c.year = today.year
         if !dated { c.month = today.month; c.day = today.day }
         guard var result = cal.date(from: c) else { continue }
-        if result < now.addingTimeInterval(-3600) {
+        // Undated times roll to tomorrow; dated ones to next year only when far in the past (December to January).
+        if result < now.addingTimeInterval(dated ? -180 * 86400 : -3600) {
             result = cal.date(byAdding: dated ? .year : .day, value: 1, to: result)!
         }
         return result.timeIntervalSince1970
@@ -101,7 +107,7 @@ func parseResetDate(_ text: String) -> Double? {
 func fetchClaude() -> Agent {
     var a = Agent(name: "Claude", short: "C")
     guard let bin = firstExecutable([home + "/.local/bin/claude", home + "/.claude/local/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]) else {
-        a.note = "Claude Code not found"; return a
+        a.note = "Claude Code not found"; a.missing = true; return a
     }
     guard let data = run(bin, ["-p", "/usage", "--output-format", "json", "--no-session-persistence",
                                "--strict-mcp-config", "--setting-sources", ""], timeout: 45),
@@ -133,7 +139,7 @@ func fetchCodex() -> Agent {
     var a = Agent(name: "ChatGPT / Codex", short: "GPT")
     guard let bin = firstExecutable(["/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
                                      "/opt/homebrew/bin/codex", "/usr/local/bin/codex", home + "/.local/bin/codex"]) else {
-        a.note = "Codex not found"; return a
+        a.note = "Codex not found"; a.missing = true; return a
     }
     let requests = """
     {"id":1,"method":"initialize","params":{"clientInfo":{"name":"agent-meter","version":"1.0"}}}
@@ -155,7 +161,7 @@ func fetchCodex() -> Agent {
     for key in ["primary", "secondary"] {
         guard let w = limits[key] as? [String: Any], let used = w["usedPercent"] as? Double else { continue }
         let mins = w["windowDurationMins"] as? Int ?? 0
-        let label = mins == 300 ? "5-hour" : mins == 10080 ? "Weekly" : "\(mins / 60)-hour"
+        let label = mins == 300 ? "5-hour" : mins == 10080 ? "Weekly" : mins >= 1440 ? "\(mins / 1440)-day" : "\(mins / 60)-hour"
         a.windows.append(Window(label: label, usedPercent: used, resetsAt: w["resetsAt"] as? Double))
     }
     a.resetsAvailable = (result["rateLimitResetCredits"] as? [String: Any])?["availableCount"] as? Int
@@ -170,6 +176,7 @@ func fetchGrok() -> Agent {
     var newest: (readAt: Double, usage: [String: Any])?
     for file in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where file.hasSuffix(".kblob") {
         guard let data = FileManager.default.contents(atPath: dir + "/" + file),
+              data.range(of: Data("\"percentUsed\"".utf8)) != nil,
               let start = data.firstIndex(of: UInt8(ascii: "{")),   // a quoted key precedes the JSON
               let json = try? JSONSerialization.jsonObject(with: data[start...]) as? [String: Any],
               let value = json["value"] as? [String: Any],
@@ -179,12 +186,15 @@ func fetchGrok() -> Agent {
         if readAt > (newest?.readAt ?? -1) { newest = (readAt, usage) }
     }
     guard let found = newest, let used = found.usage["percentUsed"] as? Double else {
-        a.note = "No saved reading. Open Grok Bot once."; return a
+        a.note = "No saved reading. Open Grok Bot once."
+        a.missing = !FileManager.default.fileExists(atPath: home + "/Library/Application Support/Grok Bot")
+        return a
     }
     let reset = (found.usage["nextResetMs"] as? Double).map { $0 / 1000 }
     let when = Date(timeIntervalSince1970: found.readAt).formatted(date: .abbreviated, time: .shortened)
     if let r = reset, r < Date().timeIntervalSince1970 {
         a.note = "Week reset since the last reading (\(when)). Open Grok Bot to update."
+        a.expired = true
         return a
     }
     a.updated = found.readAt
@@ -199,7 +209,9 @@ func fetchCustom() -> [Agent] {
     let files = (try? FileManager.default.contentsOfDirectory(atPath: providerDir)) ?? []
     return files.sorted().compactMap { file in
         let path = providerDir + "/" + file
-        guard !file.hasPrefix("."), FileManager.default.isExecutableFile(atPath: path) else { return nil }
+        var isDir: ObjCBool = false
+        guard !file.hasPrefix("."), FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue,
+              FileManager.default.isExecutableFile(atPath: path) else { return nil }
         guard let data = run(path, []), let agent = try? JSONDecoder().decode(Agent.self, from: data) else {
             return Agent(name: file, note: "Provider script failed or printed invalid JSON")
         }
@@ -207,13 +219,15 @@ func fetchCustom() -> [Agent] {
     }
 }
 
-func fetchAll() -> [Agent] {
+let builtInAgents: [(name: String, fetch: () -> Agent)] = [("Claude", fetchClaude), ("ChatGPT / Codex", fetchCodex), ("Grok", fetchGrok)]
+
+func fetchAll(skip: Set<String> = []) -> [Agent] {
     try? FileManager.default.createDirectory(atPath: providerDir, withIntermediateDirectories: true)
-    let builtIn: [() -> Agent] = [fetchClaude, fetchCodex, fetchGrok]
+    let builtIn = builtInAgents.filter { !skip.contains($0.name) }   // hidden agents cost nothing
     var results = [Agent?](repeating: nil, count: builtIn.count)
     let lock = NSLock()
     DispatchQueue.concurrentPerform(iterations: builtIn.count) { i in
-        let r = builtIn[i]()
+        let r = builtIn[i].fetch()
         lock.lock(); results[i] = r; lock.unlock()
     }
     let now = Date().timeIntervalSince1970
@@ -226,7 +240,9 @@ final class Store: ObservableObject {
     @Published var agents: [Agent] = []
     @Published var loading = false
     @Published var updated: Date?
+    @Published var names = builtInAgents.map(\.name)
     var onChange: () -> Void = {}
+    private var again = false
 
     // Grok is just a local file, so it can be re-read often at almost no cost.
     func rereadGrok() {
@@ -236,22 +252,25 @@ final class Store: ObservableObject {
     }
 
     func refresh() {
-        if loading { return }
+        if loading { again = true; return }   // run once more, so a changed setting is not missed
+        let hidden = Prefs.shared.hidden
         loading = true
         DispatchQueue.global(qos: .utility).async {
-            let fresh = fetchAll()
+            let fresh = fetchAll(skip: hidden)
             DispatchQueue.main.async {
                 // A failed read keeps the last good numbers, marked as old.
                 self.agents = fresh.map { new in
-                    guard new.windows.isEmpty, new.name != "Grok",
+                    guard new.windows.isEmpty, new.expired != true, new.missing != true,
                           var old = self.agents.first(where: { $0.name == new.name && !$0.windows.isEmpty }) else { return new }
                     let time = Date(timeIntervalSince1970: old.updated ?? 0).formatted(date: .omitted, time: .shortened)
                     old.note = "Refresh failed, showing \(time) numbers"
                     return old
                 }
+                for a in fresh where !self.names.contains(a.name) { self.names.append(a.name) }
                 self.updated = Date()
                 self.loading = false
                 self.onChange()
+                if self.again { self.again = false; self.refresh() }
             }
         }
     }
@@ -259,10 +278,10 @@ final class Store: ObservableObject {
 
 func color(_ percent: Double) -> Color { percent >= 85 ? .red : percent >= 60 ? .orange : .green }
 
-func resetLine(_ w: Window) -> String {
+func resetLine(_ w: Window, now: Date) -> String {
     guard let t = w.resetsAt else { return w.resetsText.map { "resets \($0)" } ?? "" }
     let date = Date(timeIntervalSince1970: t)
-    let left = Int(date.timeIntervalSinceNow)
+    let left = Int(date.timeIntervalSince(now))
     if left <= 0 { return "reset due" }
     let d = left / 86400, h = left % 86400 / 3600, m = left % 3600 / 60
     let span = d > 0 ? "\(d)d \(h)h" : h > 0 ? "\(h)h \(m)m" : "\(m)m"
@@ -273,6 +292,7 @@ func resetLine(_ w: Window) -> String {
 
 struct AgentView: View {
     let agent: Agent
+    let now: Date
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -298,7 +318,7 @@ struct AgentView: View {
                                 .frame(width: g.size.width * min(max(w.usedPercent, 0), 100) / 100)
                         }
                     }.frame(height: 6)
-                    Text(resetLine(w)).font(.caption2).foregroundStyle(.secondary)
+                    Text(resetLine(w, now: now)).font(.caption2).foregroundStyle(.secondary)
                 }
             }
             if let note = agent.note { Text(note).font(.caption2).foregroundStyle(.secondary) }
@@ -312,11 +332,24 @@ struct AgentView: View {
 
 struct PanelView: View {
     @ObservedObject var store: Store
+    @ObservedObject var prefs = Prefs.shared
+    @ObservedObject var page: Page
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if store.agents.isEmpty { Text("Reading usage…").foregroundStyle(.secondary) }
-            ForEach(Array(store.agents.enumerated()), id: \.offset) { _, a in
-                AgentView(agent: a)
+        Group {
+            if page.settings { SettingsView(prefs: prefs, store: store, page: page) } else { usage }
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+
+    var usage: some View {
+        let shown = store.agents.filter(prefs.shows)
+        return VStack(alignment: .leading, spacing: 12) {
+            if shown.isEmpty {
+                Text(store.updated == nil ? "Reading usage…" : "No agents to show. Turn some on in Settings.").foregroundStyle(.secondary)
+            }
+            ForEach(Array(shown.enumerated()), id: \.offset) { _, a in
+                AgentView(agent: a, now: Date())
                 Divider()
             }
             HStack {
@@ -324,12 +357,10 @@ struct PanelView: View {
                     .font(.caption2).foregroundStyle(.secondary)
                 Spacer()
                 Button("Refresh") { store.refresh() }
-                Button("Add agent") { NSWorkspace.shared.open(URL(fileURLWithPath: providerDir)) }
+                Button("Settings") { page.openSettings() }
                 Button("Quit") { NSApp.terminate(nil) }
             }.controlSize(.small)
         }
-        .padding(14)
-        .frame(width: 320)
     }
 }
 
@@ -337,11 +368,13 @@ struct PanelView: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = Store()
+    let page = Page()
+    let prefs = Prefs.shared
+    lazy var alerts = Alerts(prefs)
+    var refreshTimer: Timer?
     var item: NSStatusItem!
     let popover = NSPopover()
-    var hoverTimer: Timer?
-    var pinned = false
-    var outside = 0
+    var clickMonitor: Any?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -350,70 +383,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         button.target = self
         button.action = #selector(clicked)
-        button.addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                              owner: self, userInfo: nil))
-        let host = NSHostingController(rootView: PanelView(store: store))
+        let host = NSHostingController(rootView: PanelView(store: store, page: page))
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         popover.behavior = .applicationDefined
         popover.animates = false
-        store.onChange = { [weak self] in self?.updateTitle() }
+        store.onChange = { [weak self] in
+            guard let self else { return }
+            self.updateTitle()
+            self.alerts.check(self.store.agents)
+        }
+        prefs.onChange = { [weak self] in self?.updateTitle(); self?.scheduleRefresh() }
         store.refresh()
-        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.store.refresh() }
+        scheduleRefresh()
         Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.store.rereadGrok() }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.store.refresh() }   // give the network a moment
         }
     }
 
-    func updateTitle() {
-        let parts = store.agents.compactMap { a -> String? in
-            let name = a.short ?? String(a.name.prefix(1))
-            if a.windows.isEmpty { return a.name == "Grok" && a.note?.hasPrefix("Week reset") == true ? "\(name) ?" : nil }
-            let main = a.windows.filter { $0.label == "5-hour" || $0.label == "Weekly" }
-            let shown = main.isEmpty ? Array(a.windows.prefix(2)) : main
-            let old = a.name == "Grok" && Date().timeIntervalSince1970 - (a.updated ?? 0) > 3600
-            return "\(name) \(old ? "~" : "")" + shown.map { "\(Int($0.usedPercent.rounded()))" }.joined(separator: "·")
-        }
-        item.button?.title = parts.isEmpty ? "◔ !" : "◔ " + parts.joined(separator: "  ")
+    func scheduleRefresh() {
+        let seconds = Double(prefs.refreshMinutes * 60)
+        if refreshTimer?.timeInterval == seconds { return }
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { [weak self] _ in self?.store.refresh() }
     }
 
-    @objc func mouseEntered(with event: NSEvent) { show() }
-    @objc func mouseExited(with event: NSEvent) {}
+    func updateTitle() { item.button?.title = barTitle(store.agents, prefs) }
 
-    @objc func clicked() {
-        if popover.isShown && pinned { close() } else { show(); pinned = true }
-    }
+    @objc func clicked() { popover.isShown ? close() : show() }
 
     func show() {
+        guard let button = item.button else { return }
+        page.settings = false
         store.rereadGrok()
+        store.objectWillChange.send()   // redraw countdowns
         if let u = store.updated, Date().timeIntervalSince(u) > 60 { store.refresh() }
-        guard !popover.isShown, let button = item.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        outside = 0
-        hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.checkHover() }
-    }
-
-    // Close once the pointer has left both the icon and the panel (unless clicked open).
-    func checkHover() {
-        let mouse = NSEvent.mouseLocation
-        let icon = item.button?.window?.frame.insetBy(dx: -4, dy: -10) ?? .zero
-        let panel = popover.contentViewController?.view.window?.frame.insetBy(dx: -10, dy: -10) ?? .zero
-        if icon.contains(mouse) || panel.contains(mouse) { outside = 0; return }
-        outside += 1
-        let clickedAway = NSEvent.pressedMouseButtons != 0
-        if clickedAway || (!pinned && outside >= 2) { close() }
+        // A click anywhere else closes the panel; clicks on the icon are left to clicked().
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            if self?.item.button?.window?.frame.contains(NSEvent.mouseLocation) != true { self?.close() }
+        }
     }
 
     func close() {
-        popover.performClose(nil)
-        pinned = false
-        hoverTimer?.invalidate()
+        popover.close()
+        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
     }
 }
 
 // MARK: - Entry
-// --print dumps the readings; --snapshot <file> renders the panel to a PNG.
+// --print dumps the readings; --snapshot <file> renders the panel to a PNG (add --settings for that page).
 
 signal(SIGPIPE, SIG_IGN)   // writing to a tool that already quit returns an error instead of crashing
 let args = CommandLine.arguments
@@ -428,7 +448,9 @@ if let i = args.firstIndex(of: "--snapshot"), args.count > i + 1 {
         let store = Store()
         store.agents = fetchAll()
         store.updated = Date()
-        let view = NSHostingView(rootView: PanelView(store: store).background(Color(nsColor: .windowBackgroundColor)))
+        let page = Page()
+        if args.contains("--settings") { page.openSettings() }
+        let view = NSHostingView(rootView: PanelView(store: store, page: page).background(Color(nsColor: .windowBackgroundColor)))
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
         let win = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.contentView = view

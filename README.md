@@ -1,7 +1,7 @@
 # AgentMeter
 
 A small Mac menu bar app that shows how much of your AI agent limits you've used and when they reset.
-Hover to see limits; click to pin the panel open. It sends no prompts, so it uses none of your model usage.
+Click the icon to see limits; click again, or anywhere else, to close. It sends no prompts, so it uses none of your model usage.
 
 ## Install
 
@@ -19,13 +19,19 @@ Needs macOS 13 or newer.
 |---|---|---|
 | Claude | Claude Code, signed in | runs its `/usage` command |
 | ChatGPT / Codex | ChatGPT app or Codex CLI, signed in | asks Codex for account limits |
-| Grok | Grok Bot app | reads the last usage reading Grok Bot saved; `~` in the menu bar means it is over an hour old, `?` that the week has reset since |
+| Grok | Grok Bot app | reads the last usage reading Grok Bot saved; `?` in the menu bar means the week has reset since |
 
+`~` in the menu bar means a reading is over an hour old.
 An agent you don't have shows a short "not found" or "no reading" note.
 
 ## Build it yourself
 
 `sh build.sh` (needs Xcode command line tools) installs to `~/Applications/AgentMeter.app`.
+
+## Settings
+
+Click the icon, then **Settings**: start at login, how often to refresh, what the menu bar shows,
+alerts near a limit or when one resets, and which agents appear. Alerts are off until you turn them on.
 
 ## Add an agent
 
